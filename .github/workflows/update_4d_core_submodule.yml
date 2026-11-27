@@ -1,22 +1,17 @@
 name: Update submodule in 4D-core
 
-# Replaces TeamCity job Building4D_Main_Submodules_BuildChain.
-# Points this repository's submodule in 4d/4D-core (same branch name, path read from its .gitmodules)
-# to a commit of this repository, through the GitHub API only (no clone).
-# - Automatic: after a successful "Build" run triggered by a push (built commit).
-# - Manual: "Run workflow" on a branch (head commit of that branch).
-# Requires secret CORE_REPO_TOKEN (Contents read/write on 4d/4D-core).
-# workflow_run only fires from the copy of this file on the default branch.
-
 on:
   workflow_run:
-    workflows: [Build]
-    types: [completed]
+    workflows:
+      - Build and Sync to GitLab
+    types:
+      - completed
     branches:
       - main
-      - '**.x'                       # e.g. 21.x
-      - '**[0-9][0-9]R[0-9]'         # e.g. 21R2
-      - '**[0-9][0-9]R[0-9][0-9]'    # e.g. 20R10
+      - '**.x'
+      - '**[0-9][0-9]R[0-9]'
+      - '**[0-9][0-9]R[0-9][0-9]'
+
   workflow_dispatch:
 
 concurrency:
@@ -28,89 +23,227 @@ permissions:
 
 jobs:
   update:
-    # Skip failed/cancelled builds and pull_request builds
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+      (
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
+
     runs-on: ubuntu-latest
     timeout-minutes: 5
+
     env:
       CORE_REPO: 4d/4D-core
       BRANCH: ${{ github.event.workflow_run.head_branch || github.ref_name }}
       NEW: ${{ github.event.workflow_run.head_sha || github.sha }}
       GH_TOKEN: ${{ secrets.CORE_REPO_TOKEN }}
       SRC_TOKEN: ${{ github.token }}
+
     steps:
-      - name: Point the submodule to the commit
+      - name: Point the submodule to the synced commit
         run: |
           set -euo pipefail
+
           core="repos/$CORE_REPO"
 
-          if [ -z "$GH_TOKEN" ]; then
+          if [ -z "${GH_TOKEN:-}" ]; then
             echo "::error::Secret CORE_REPO_TOKEN is not set (or not available to this run)"
             exit 1
           fi
-          # A private repo returns 404 (not 403) when the token cannot see it
+
           if ! gh api "$core" --silent; then
-            echo "::error::CORE_REPO_TOKEN cannot access $CORE_REPO: it needs Contents read/write on it" \
-              "(fine-grained PAT: resource owner 4d, repo selected, approved by the org; classic PAT: repo scope + SSO authorized)"
+            echo "::error::CORE_REPO_TOKEN cannot access $CORE_REPO"
             exit 1
           fi
 
-          # Head of the same-named 4D-core branch (empty if it does not exist)
-          head=$(gh api "$core/git/matching-refs/heads/$BRANCH" \
-            --jq '.[] | select(.ref == "refs/heads/" + env.BRANCH) | .object.sha')
+          head=$(
+            gh api "$core/git/matching-refs/heads/$BRANCH" \
+              --jq '.[] | select(.ref == "refs/heads/" + env.BRANCH) | .object.sha'
+          )
+
           if [ -z "$head" ]; then
             echo "::notice::No branch $BRANCH in $CORE_REPO, nothing to do"
             exit 0
           fi
-          # Submodule path = .gitmodules entry whose URL targets this repository
-          # (https://github.com/owner/repo[.git], git@github.com:owner/repo[.git] or ../repo[.git])
+
+          ####################################################################
+          # Find submodule path in 4D-core
+          ####################################################################
+
           gitmodules=$(mktemp)
-          gh api "$core/contents/.gitmodules?ref=$head" -H 'Accept: application/vnd.github.raw' >"$gitmodules"
-          repo_lc=${GITHUB_REPOSITORY,,}
+
+          gh api "$core/contents/.gitmodules?ref=$head" \
+            -H 'Accept: application/vnd.github.raw' \
+            > "$gitmodules"
+
+          repo_lc="${GITHUB_REPOSITORY,,}"
+          repo_name="${repo_lc#*/}"
+
+          echo "::group::Submodule detection"
+          echo "Repository      : $repo_lc"
+          echo "Repository name : $repo_name"
+          echo "Branch          : $BRANCH"
+          echo "Head SHA        : $head"
+
+          git config -f "$gitmodules" \
+            --get-regexp '^submodule\..*\.url$' || true
+
+          echo "::endgroup::"
+
           paths=()
-          while read -r key url; do
-            url=${url,,}; url=${url%/}; url=${url%.git}
+
+          while IFS= read -r line
+          do
+            url="${line##* }"
+            key="${line% $url}"
+
+            url="${url,,}"
+            url="${url%.git}"
+            url="${url%/}"
+
+            echo "Checking key=[$key] url=[$url]"
+
             case "$url" in
-              */"$repo_lc" | *:"$repo_lc" | ../"${repo_lc#*/}")
-                name=${key#submodule.}; name=${name%.url}
-                paths+=("$(git config -f "$gitmodules" "submodule.$name.path")") ;;
+              */"$repo_lc"|*:"$repo_lc"|../"$repo_name")
+
+                name="${key#submodule.}"
+                name="${name%.url}"
+
+                path=$(git config -f "$gitmodules" "submodule.$name.path")
+
+                echo "MATCH: $url -> $path"
+
+                paths+=("$path")
+                ;;
             esac
-          done < <(git config -f "$gitmodules" --get-regexp '^submodule\..*\.url$' || true)
+
+          done < <(
+            git config -f "$gitmodules" \
+              --get-regexp '^submodule\..*\.url$' || true
+          )
+
           if [ ${#paths[@]} -eq 0 ]; then
-            echo "::notice::$GITHUB_REPOSITORY is not a submodule of $CORE_REPO@$BRANCH, nothing to do"
-            exit 0
-          elif [ ${#paths[@]} -gt 1 ]; then
-            echo "::error::$GITHUB_REPOSITORY matches several submodules of $CORE_REPO@$BRANCH: ${paths[*]}"
+
+            echo "::group::.gitmodules content"
+            cat "$gitmodules"
+            echo "::endgroup::"
+
+            echo "::error::$GITHUB_REPOSITORY not found in $CORE_REPO@$BRANCH"
+
             exit 1
+
+          elif [ ${#paths[@]} -gt 1 ]; then
+
+            echo "::error::$GITHUB_REPOSITORY matches several submodules of $CORE_REPO@$BRANCH: ${paths[*]}"
+
+            exit 1
+
           fi
-          export SUBMODULE=${paths[0]}
+
+          export SUBMODULE="${paths[0]}"
+
+          echo "Resolved submodule path: $SUBMODULE"
+
+          ####################################################################
+          # Current submodule SHA
+          ####################################################################
 
           base_tree=$(gh api "$core/git/commits/$head" --jq .tree.sha)
-          old=$(gh api "$core/contents/$SUBMODULE?ref=$head" --jq 'select(.type == "submodule") | .sha')
 
-          # Never move the pointer backwards (older run re-run, or newer commit already synced)
-          cmp=$(GH_TOKEN=$SRC_TOKEN gh api "repos/$GITHUB_REPOSITORY/compare/$old...$NEW")
+          old=$(
+            gh api "$core/contents/$SUBMODULE?ref=$head" \
+              --jq 'select(.type == "submodule") | .sha'
+          )
+
+          ####################################################################
+          # Do not move backward
+          ####################################################################
+
+          cmp=$(
+            GH_TOKEN=$SRC_TOKEN \
+            gh api "repos/$GITHUB_REPOSITORY/compare/$old...$NEW"
+          )
+
           status=$(jq -r .status <<<"$cmp")
-          if [ "$status" = identical ] || [ "$status" = behind ]; then
+
+          if [ "$status" = "identical" ] || [ "$status" = "behind" ]; then
             echo "::notice::$SUBMODULE already up to date on $CORE_REPO@$BRANCH"
             exit 0
           fi
 
-          # Message format of the TeamCity job: one subject line per commit (compare API caps at 250),
-          # one Co-authored-by trailer per distinct author
-          subjects=$(jq -r '.commits | reverse | .[].commit.message | split("\n")[0]' <<<"$cmp" | tr -d '\r')
-          coauthors=$(jq -r '.commits[].commit.author | "Co-authored-by: \(.name) <\(.email)>"' <<<"$cmp" | sort -u)
-          message=$(printf 'Update submodule %s [bot]\n\n%s\n\n%s' "$SUBMODULE" "$subjects" "$coauthors")
+          ####################################################################
+          # Commit message
+          ####################################################################
 
-          tree=$(jq -n --arg base "$base_tree" --arg sha "$NEW" \
-              '{base_tree: $base, tree: [{path: env.SUBMODULE, mode: "160000", type: "commit", sha: $sha}]}' |
-            gh api "$core/git/trees" --input - --jq .sha)
-          commit=$(jq -n --arg msg "$message" --arg tree "$tree" --arg parent "$head" \
-              '{message: $msg, tree: $tree, parents: [$parent], author: {name: "_compilator", email: "compilator@4d.com"}}' |
-            gh api "$core/git/commits" --input - --jq .sha)
-          # Fast-forward only: fails if 4D-core moved meanwhile (re-run the job)
-          gh api -X PATCH "$core/git/refs/heads/$BRANCH" -f sha="$commit" -F force=false --silent
+          subjects=$(
+            jq -r \
+              '.commits | reverse | .[].commit.message | split("\n")[0]' \
+              <<<"$cmp" | tr -d '\r'
+          )
 
-          echo "$SUBMODULE: ${old:0:8} → ${NEW:0:8} on $CORE_REPO@$BRANCH ($commit)" >>"$GITHUB_STEP_SUMMARY"
+          coauthors=$(
+            jq -r \
+              '.commits[].commit.author | "Co-authored-by: \(.name) <\(.email)>"' \
+              <<<"$cmp" | sort -u
+          )
+
+          message=$(
+            printf \
+              'Update submodule %s [bot]\n\n%s\n\n%s' \
+              "$SUBMODULE" \
+              "$subjects" \
+              "$coauthors"
+          )
+
+          ####################################################################
+          # Create tree
+          ####################################################################
+
+          tree=$(
+            jq -n \
+              --arg base "$base_tree" \
+              --arg sha "$NEW" \
+              '{
+                base_tree: $base,
+                tree: [{
+                  path: env.SUBMODULE,
+                  mode: "160000",
+                  type: "commit",
+                  sha: $sha
+                }]
+              }' |
+            gh api "$core/git/trees" --input - --jq .sha
+          )
+
+          commit=$(
+            jq -n \
+              --arg msg "$message" \
+              --arg tree "$tree" \
+              --arg parent "$head" \
+              '{
+                message: $msg,
+                tree: $tree,
+                parents: [$parent],
+                author: {
+                  name: "_compilator",
+                  email: "compilator@4d.com"
+                }
+              }' |
+            gh api "$core/git/commits" --input - --jq .sha
+          )
+
+          ####################################################################
+          # Fast-forward only
+          ####################################################################
+
+          gh api \
+            -X PATCH \
+            "$core/git/refs/heads/$BRANCH" \
+            -f sha="$commit" \
+            -F force=false \
+            --silent
+
+          echo "$SUBMODULE: ${old:0:8} -> ${NEW:0:8} on $CORE_REPO@$BRANCH ($commit)" \
+            >> "$GITHUB_STEP_SUMMARY"
