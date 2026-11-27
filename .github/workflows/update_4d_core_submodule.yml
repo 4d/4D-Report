@@ -3,7 +3,7 @@ name: Update submodule in 4D-core
 on:
   workflow_run:
     workflows:
-      - Build and Sync to GitLab
+      - Build
     types:
       - completed
     branches:
