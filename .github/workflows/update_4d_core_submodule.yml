@@ -54,14 +54,12 @@ jobs:
           fi
 
           if ! gh api "$core" --silent; then
-            echo "::error::CORE_REPO_TOKEN cannot access $CORE_REPO"
+            echo "::error::CORE_REPO_TOKEN cannot access $CORE_REPO: it needs Contents read/write access"
             exit 1
           fi
 
-          head=$(
-            gh api "$core/git/matching-refs/heads/$BRANCH" \
-              --jq '.[] | select(.ref == "refs/heads/" + env.BRANCH) | .object.sha'
-          )
+          head=$(gh api "$core/git/matching-refs/heads/$BRANCH" \
+            --jq '.[] | select(.ref == "refs/heads/" + env.BRANCH) | .object.sha')
 
           if [ -z "$head" ]; then
             echo "::notice::No branch $BRANCH in $CORE_REPO, nothing to do"
@@ -75,8 +73,7 @@ jobs:
           gitmodules=$(mktemp)
 
           gh api "$core/contents/.gitmodules?ref=$head" \
-            -H 'Accept: application/vnd.github.raw' \
-            > "$gitmodules"
+            -H 'Accept: application/vnd.github.raw' > "$gitmodules"
 
           repo_lc="${GITHUB_REPOSITORY,,}"
           repo_name="${repo_lc#*/}"
@@ -152,19 +149,15 @@ jobs:
 
           base_tree=$(gh api "$core/git/commits/$head" --jq .tree.sha)
 
-          old=$(
-            gh api "$core/contents/$SUBMODULE?ref=$head" \
-              --jq 'select(.type == "submodule") | .sha'
-          )
+          old=$(gh api "$core/contents/$SUBMODULE?ref=$head" \
+            --jq 'select(.type == "submodule") | .sha')
 
           ####################################################################
           # Do not move backward
           ####################################################################
 
-          cmp=$(
-            GH_TOKEN=$SRC_TOKEN \
-            gh api "repos/$GITHUB_REPOSITORY/compare/$old...$NEW"
-          )
+          cmp=$(GH_TOKEN=$SRC_TOKEN \
+            gh api "repos/$GITHUB_REPOSITORY/compare/$old...$NEW")
 
           status=$(jq -r .status <<<"$cmp")
 
@@ -189,13 +182,11 @@ jobs:
               <<<"$cmp" | sort -u
           )
 
-          message=$(
-            printf \
-              'Update submodule %s [bot]\n\n%s\n\n%s' \
-              "$SUBMODULE" \
-              "$subjects" \
-              "$coauthors"
-          )
+          message=$(printf \
+            'Update submodule %s [bot]\n\n%s\n\n%s' \
+            "$SUBMODULE" \
+            "$subjects" \
+            "$coauthors")
 
           ####################################################################
           # Create tree
