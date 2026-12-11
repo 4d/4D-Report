@@ -50,7 +50,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: 4d/gitlabsync-action
-        ref: main
+        ref: 714e3c0d8cdb885ab6df5857341d67f96118dba4 # internal action
         path: .github/workflows/external/sync
         token: ${{ secrets.CI_GIT_SYNC }}
 
