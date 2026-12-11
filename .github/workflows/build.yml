@@ -30,7 +30,14 @@ jobs:
         token: ${{ secrets.DLTK }}
   sync:
     needs: ["build"]
-    runs-on: [self-hosted, macOS, ARM64]
+    # Self-hosted: the internal GitLab is on the 4D network. Any machine of the group: Mac or Windows.
+    runs-on:
+      group: CI-4D
+    timeout-minutes: 30
+    # One mirror per ref at a time, whatever the machine; a deletion shares the group of its branch.
+    concurrency:
+      group: sync-gitlab-${{ github.event_name == 'delete' && github.event.ref || github.ref_name }}
+      cancel-in-progress: false
     name: Git Repo Sync
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,4 +60,5 @@ jobs:
         target-url: ${{ secrets.TARGET_URL }}
         target-username: ${{ secrets.TARGET_USERNAME }}
         target-token: ${{ secrets.TARGET_TOKEN }}
+        skip-ssl-verify: true
 
